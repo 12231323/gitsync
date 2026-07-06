@@ -1013,15 +1013,18 @@ def cmd_watch(args):
         # ---- 分支保护警告 ----
         protected = get_protected_branches(project_config)
         if is_branch_protected(current_branch, protected):
-            print_warn(f"⚠ 你在 {bold(current_branch)} 分支上直接提交！")
-            print(f"     {yellow('建议：')}")
-            print(f"       1. git checkout -b feature/你的功能名")
-            print(f"       2. 在新分支上开发")
-            print(f"       3. 通过 Pull Request 合并到 {current_branch}")
-            confirm = input(f"     {yellow('仍要继续？(y/N): ')}")
-            if confirm.lower() not in ("y", "yes"):
-                print(yellow("    已取消"))
-                continue
+            if args.yes:
+                print_warn(f"⚠ 在保护分支 {bold(current_branch)} 上操作（已通过 --yes 跳过确认）")
+            else:
+                print_warn(f"⚠ 你在 {bold(current_branch)} 分支上直接提交！")
+                print(f"     {yellow('建议：')}")
+                print(f"       1. git checkout -b feature/你的功能名")
+                print(f"       2. 在新分支上开发")
+                print(f"       3. 通过 Pull Request 合并到 {current_branch}")
+                confirm = input(f"     {yellow('仍要继续？(y/N): ')}")
+                if confirm.lower() not in ("y", "yes"):
+                    print(yellow("    已取消"))
+                    continue
 
         # ---- 拉取远程 ----
         if has_remote(p):
@@ -1164,19 +1167,22 @@ def cmd_sync(args):
     # ---- 分支保护警告 ----
     protected = get_protected_branches(project_config)
     if is_branch_protected(current_branch, protected):
-        print(f"\n  {yellow('⚠')}  {yellow(bold('保护分支警告'))}")
-        print(f"  {yellow('─' * 35)}")
-        print(f"  你正在 {bold(current_branch)} 分支上直接提交！")
-        print(f"  ")
-        print(f"  {yellow('推荐做法：')}")
-        print(f"    1. git checkout -b feature/你的功能名")
-        print(f"    2. 在新分支上开发并 sync")
-        print(f"    3. 在GitHub上创建 Pull Request 合并到 {current_branch}")
-        print(f"  ")
-        confirm = input(f"  {yellow('确定要直接在 ' + current_branch + ' 上提交？(y/N): ')}")
-        if confirm.lower() not in ("y", "yes"):
-            print(yellow("  已取消"))
-            return
+        if args.yes:
+            print_warn(f"⚠ 在保护分支 {bold(current_branch)} 上操作（已通过 --yes 跳过确认）")
+        else:
+            print(f"\n  {yellow('⚠')}  {yellow(bold('保护分支警告'))}")
+            print(f"  {yellow('─' * 35)}")
+            print(f"  你正在 {bold(current_branch)} 分支上直接提交！")
+            print(f"  ")
+            print(f"  {yellow('推荐做法：')}")
+            print(f"    1. git checkout -b feature/你的功能名")
+            print(f"    2. 在新分支上开发并 sync")
+            print(f"    3. 在GitHub上创建 Pull Request 合并到 {current_branch}")
+            print(f"  ")
+            confirm = input(f"  {yellow('确定要直接在 ' + current_branch + ' 上提交？(y/N): ')}")
+            if confirm.lower() not in ("y", "yes"):
+                print(yellow("  已取消"))
+                return
 
     # ---- Step 2: 拉取远程 ----
     print_step("2/6", "同步远程仓库...")
@@ -1486,6 +1492,7 @@ def cmd_status(args):
     # 远程信息
     print(f"\n  {bold('🌐 远程仓库')}")
     print(f"  {dim('─' * 35)}")
+    ahead, behind = 0, 0
     if remote_url:
         safe_url = remote_url
         if "@" in safe_url:
@@ -1913,6 +1920,7 @@ def main():
         help="自动监护：扫描变更→提交→推送（分支感知）"
     )
     p_watch.add_argument("path", nargs="?", default=None, help="指定仓库路径（可选）")
+    p_watch.add_argument("-y", "--yes", action="store_true", help="跳过保护分支确认")
 
     # ---- sync (NEW) ----
     p_sync = subparsers.add_parser(
@@ -1921,6 +1929,7 @@ def main():
     )
     p_sync.add_argument("path", nargs="?", default=None, help="仓库路径（默认当前目录）")
     p_sync.add_argument("-m", "--message", help="自定义提交信息", metavar="MSG")
+    p_sync.add_argument("-y", "--yes", action="store_true", help="跳过保护分支确认")
 
     # ---- clone (NEW) ----
     p_clone = subparsers.add_parser(
