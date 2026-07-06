@@ -1,0 +1,28 @@
+{
+  "version": "2.0",
+  "project": "gitsync",
+  "description": "Git团队协作同步助手 — 让Git新手也能高效协作",
+  "team": [
+    {"name": "wdbls", "role": "maintainer"}
+  ],
+  "rules": {
+    "protect_branches": ["main", "master", "release/*"],
+    "commit_style": "conventional",
+    "commit_template": "{type}: {message}",
+    "pull_before_push": true,
+    "require_gpg_sign": false,
+    "branch_naming": {
+      "feature": "feature/{desc}",
+      "fix": "fix/{desc}",
+      "docs": "docs/{desc}",
+      "refactor": "refactor/{desc}"
+    }
+  },
+  "templates": {
+    "gitignore": "python"
+  },
+  "onboarding": {
+    "setup_commands": [],
+    "getting_started": "运行 gitsync sync 开始团队同步\n新功能请创建分支: git checkout -b feature/你的功能\n完成后去GitHub创建Pull Request"
+  }
+}
