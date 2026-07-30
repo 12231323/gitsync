@@ -208,9 +208,15 @@ def check_git():
     except (subprocess.CalledProcessError, FileNotFoundError):
         return False
 
-def run_git(path, args, check=True, timeout=120):
+def run_git(path, args, check=True, timeout=120, env=None):
     """在指定目录执行git命令。返回 CompletedProcess。"""
     cmd = ["git"] + args
+    # 构建环境变量：防止凭证管理器挂起、跳过SSL验证问题
+    run_env = os.environ.copy()
+    run_env.setdefault("GIT_TERMINAL_PROMPT", "0")   # 禁止交互式凭证提示
+    run_env.pop("GIT_ASKPASS", None)                   # 清除可能挂起的 askpass
+    if env:
+        run_env.update(env)
     try:
         result = subprocess.run(
             cmd,
@@ -219,7 +225,8 @@ def run_git(path, args, check=True, timeout=120):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout
+            timeout=timeout,
+            env=run_env
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"Git命令超时: {' '.join(cmd)}")
@@ -248,19 +255,22 @@ def get_current_branch(path):
     except Exception:
         return None
 
-def get_remote_status(path):
+def get_remote_status(path, skip_fetch=False):
     """
     获取本地相对于远程的状态。
     返回 (ahead, behind) — 领先和落后的提交数。
     无远程或无跟踪分支时返回 (0, 0)。
+
+    skip_fetch=True：跳过 fetch（调用者已经 fetch 过时使用，避免重复拉取）
     """
     try:
         branch = get_current_branch(path)
         if not branch:
             return (0, 0)
 
-        # 先 fetch（静默）
-        run_git(path, ["fetch", "--quiet"], check=False, timeout=30)
+        if not skip_fetch:
+            # 先 fetch（静默），超时从 30s 提升到 120s
+            run_git(path, ["fetch", "origin", "--quiet"], check=False, timeout=120)
 
         # 检查 ahead/behind
         result = run_git(
@@ -307,6 +317,8 @@ def fetch_and_pull(path):
     """
     团队协作核心：先 fetch 再 pull（fast-forward only）。
     返回 (success: bool, message: str, had_conflict: bool)
+
+    注意：fetch 失败不会中断流程，只给出警告 — 本地提交和推送仍可继续。
     """
     if not has_remote(path):
         return (True, "无远程仓库，跳过拉取", False)
@@ -315,10 +327,36 @@ def fetch_and_pull(path):
     if not branch:
         return (False, "无法检测当前分支（可能处于 detached HEAD 状态）", False)
 
-    # Step 1: fetch
-    fetch_result = run_git(path, ["fetch", "origin", "--quiet"], check=False, timeout=60)
+    # Step 1: fetch（超时 180s，应对慢网络；失败不中断，只警告）
+    _t0 = _time.time()
+    try:
+        fetch_result = run_git(path, ["fetch", "origin", "--quiet"], check=False, timeout=180)
+        _elapsed = _time.time() - _t0
+    except RuntimeError as e:
+        _elapsed = _time.time() - _t0
+        err_str = str(e)
+        if "超时" in err_str:
+            print_warn(f"连接远程仓库超时（{_elapsed:.0f}秒），跳过同步远程")
+            print(f"     {yellow('→')} 网络较慢或 GitHub 不可达，将继续本地提交流程")
+            print(f"     {yellow('→')} 网络恢复后重新运行 {blue('gitsync sync')} 即可同步")
+            return (True, "远程同步跳过（网络超时）", False)
+        print_warn(f"无法连接远程仓库（{_elapsed:.0f}秒），跳过同步远程")
+        print(f"     {yellow('→')} 错误: {err_str[:120]}")
+        return (True, "远程同步跳过（网络问题）", False)
+
     if fetch_result.returncode != 0:
-        return (False, f"无法连接到远程仓库: {fetch_result.stderr.strip()[:100]}", False)
+        stderr = fetch_result.stderr.strip()
+        # 常见错误诊断
+        if "could not resolve host" in stderr.lower():
+            print_warn("无法解析 GitHub 域名（DNS），跳过同步远程")
+            return (True, "远程同步跳过（DNS 问题）", False)
+        if "Connection refused" in stderr.lower() or "Connection timed out" in stderr.lower():
+            print_warn("无法连接 GitHub，跳过同步远程")
+            return (True, "远程同步跳过（网络问题）", False)
+        if "Permission denied" in stderr or "Authentication failed" in stderr:
+            return (False, f"远程仓库认证失败: {stderr[:100]}", False)
+        print_warn(f"fetch 失败: {stderr[:100]}")
+        return (True, "远程同步跳过（fetch 失败）", False)
 
     # Step 2: 检查是否落后
     behind_result = run_git(
@@ -341,7 +379,7 @@ def fetch_and_pull(path):
         path,
         ["pull", "--ff-only", "origin", branch],
         check=False,
-        timeout=120
+        timeout=180
     )
 
     if pull_result.returncode == 0:
@@ -352,7 +390,8 @@ def fetch_and_pull(path):
             return (False,
                 f"无法快进合并！本地和远程分支已分叉。\n"
                 f"  {yellow('→')} 请手动解决：git pull origin {branch}（可能需要处理冲突）", True)
-        return (False, f"拉取失败: {stderr[:150]}", False)
+        print_warn(f"拉取失败: {stderr[:150]}")
+        return (True, "远程拉取跳过，继续本地流程", False)
 
 
 def push_current_branch(path):
@@ -362,19 +401,23 @@ def push_current_branch(path):
         return (False, "无法检测当前分支")
 
     env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
     env.pop("GIT_ASKPASS", None)
     env["GIT_SSL_NO_VERIFY"] = "1"
 
-    result = subprocess.run(
-        ["git", "-c", "credential.helper=", "push", "-u", "origin", branch],
-        cwd=str(path),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=300,
-        env=env
-    )
+    try:
+        result = subprocess.run(
+            ["git", "-c", "credential.helper=", "push", "-u", "origin", branch],
+            cwd=str(path),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            env=env
+        )
+    except subprocess.TimeoutExpired:
+        return (False, "推送超时（300秒）。可能是文件过大或网络太慢，建议稍后重试。")
 
     if result.returncode == 0:
         return (True, result.stdout.strip())
@@ -495,6 +538,174 @@ def github_api_post(token, endpoint, data):
     except urllib.error.URLError as e:
         raise RuntimeError(f"无法连接GitHub: {e.reason}")
 
+def github_api_put(token, endpoint, data=None):
+    """GitHub PUT 请求"""
+    url = f"https://api.github.com{endpoint}"
+    body = json.dumps(data).encode("utf-8") if data else None
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"token {token}",
+            "User-Agent": "gitsync/2.0",
+            "Accept": "application/vnd.github.v3+json",
+            "Content-Type": "application/json"
+        } if data else {
+            "Authorization": f"token {token}",
+            "User-Agent": "gitsync/2.0",
+            "Accept": "application/vnd.github.v3+json"
+        },
+        method="PUT"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body_text = e.read().decode("utf-8")
+        raise RuntimeError(f"GitHub API请求失败 (HTTP {e.code}): {body_text}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"无法连接GitHub: {e.reason}")
+
+def github_api_delete(token, endpoint):
+    """GitHub DELETE 请求"""
+    url = f"https://api.github.com{endpoint}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"token {token}",
+            "User-Agent": "gitsync/2.0",
+            "Accept": "application/vnd.github.v3+json"
+        },
+        method="DELETE"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        body_text = e.read().decode("utf-8")
+        raise RuntimeError(f"GitHub API请求失败 (HTTP {e.code}): {body_text}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"无法连接GitHub: {e.reason}")
+
+
+def parse_github_url(remote_url):
+    """
+    从 GitHub remote URL 中提取 owner 和 repo 名。
+    支持 HTTPS 和 SSH 格式：
+      https://github.com/owner/repo.git  → (owner, repo)
+      git@github.com:owner/repo.git      → (owner, repo)
+    """
+    if not remote_url:
+        return None, None
+    url = remote_url.rstrip("/").rstrip(".git")
+    # HTTPS 格式
+    if "github.com/" in url:
+        parts = url.split("github.com/")[-1]
+        parts = parts.split("/")
+        if len(parts) >= 2:
+            return parts[0], parts[1]
+    # SSH 格式: git@github.com:owner/repo
+    if "github.com:" in url:
+        parts = url.split("github.com:")[-1]
+        parts = parts.split("/")
+        if len(parts) >= 2:
+            return parts[0], parts[1]
+    return None, None
+
+
+def add_collaborator(token, owner, repo, username, permission="push"):
+    """
+    通过 GitHub API 邀请协作者。
+    permission: "pull" (只读), "push" (读写), "admin" (管理员)
+    返回邀请状态和 URL。
+    """
+    endpoint = f"/repos/{owner}/{repo}/collaborators/{username}"
+    data = {"permission": permission}
+    try:
+        result = github_api_put(token, endpoint, data)
+        invited = result.get("invitee") or result.get("html_url")
+        if invited:
+            return (True, f"已向 {username} 发送邀请（{permission} 权限）")
+        # 201 = 已添加, 204 = 已是协作者
+        return (True, f"{username} 已是仓库协作者（{permission} 权限）")
+    except RuntimeError as e:
+        err_str = str(e)
+        if "404" in err_str:
+            return (False, f"用户 {username} 不存在，请确认 GitHub 用户名是否正确")
+        if "422" in err_str:
+            return (False, f"无法邀请 {username}，可能已经是协作者或仓库已达上限")
+        return (False, f"邀请失败: {err_str[:150]}")
+
+
+def create_deploy_key(token, owner, repo, title="gitsync-deploy-key", read_only=True):
+    """
+    为仓库创建只读部署密钥（SSH key pair）。
+    返回 (success, public_key, private_key, message)。
+    """
+    # Step 1: 生成 SSH 密钥对
+    key_dir = CONFIG_DIR / "deploy_keys"
+    key_dir.mkdir(parents=True, exist_ok=True)
+    key_name = f"gitsync_{repo}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    key_path = key_dir / key_name
+    pub_key_path = key_dir / f"{key_name}.pub"
+
+    try:
+        result = subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-f", str(key_path),
+             "-N", "", "-C", f"gitsync-deploy-{repo}", "-q"],
+            capture_output=True, text=True, timeout=30
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        # ssh-keygen 不可用，尝试 RSA
+        try:
+            result = subprocess.run(
+                ["ssh-keygen", "-t", "rsa", "-b", "4096", "-f", str(key_path),
+                 "-N", "", "-C", f"gitsync-deploy-{repo}", "-q"],
+                capture_output=True, text=True, timeout=30
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return (False, None, None,
+                    "无法生成 SSH 密钥（ssh-keygen 不可用）。\n"
+                    f"  {yellow('→')} 请手动添加协作者：gitsync team add-member <GitHub用户名>")
+
+    if result.returncode != 0:
+        return (False, None, None,
+                f"SSH 密钥生成失败: {result.stderr.strip()[:100]}")
+
+    # Step 2: 读取公钥
+    try:
+        public_key = pub_key_path.read_text(encoding="utf-8").strip()
+        private_key = key_path.read_text(encoding="utf-8")
+    except OSError as e:
+        return (False, None, None, f"读取密钥文件失败: {e}")
+
+    # Step 3: 注册为 GitHub deploy key
+    endpoint = f"/repos/{owner}/{repo}/keys"
+    data = {
+        "title": f"{title}-{datetime.now().strftime('%Y%m%d%H%M')}",
+        "key": public_key,
+        "read_only": read_only
+    }
+    try:
+        api_result = github_api_post(token, endpoint, data)
+        key_id = api_result.get("id")
+        return (True, public_key, private_key,
+                f"部署密钥已创建（ID: {key_id}，{'只读' if read_only else '读写'}）")
+    except RuntimeError as e:
+        # 清理失败的密钥文件
+        try:
+            key_path.unlink(missing_ok=True)
+            pub_key_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        err_str = str(e)
+        if "key is already in use" in err_str.lower():
+            return (False, None, None, "该公钥已在此仓库中使用")
+        if "Validation Failed" in err_str:
+            return (False, None, None, f"密钥格式无效: {err_str[:150]}")
+        return (False, None, None, f"注册部署密钥失败: {err_str[:150]}")
+
+
 def get_github_username(token):
     """获取当前GitHub用户名"""
     data = github_api_get(token, "/user")
@@ -564,7 +775,7 @@ def cmd_init(args):
             (folder / ".gitkeep").write_text("")
             run_git(folder, ["add", ".gitkeep"])
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M')
-            run_git(folder, ["commit", "-m", f"🎉 gitsync 初始化: {timestamp}"])
+            run_git(folder, ["commit", "--no-gpg-sign", "-m", f"🎉 gitsync 初始化: {timestamp}"])
             print_ok("已创建初始提交")
         else:
             print_warn("没有文件需要提交")
@@ -623,7 +834,7 @@ def cmd_init(args):
 
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M')
         commit_msg = f"🎉 gitsync 初始化: {timestamp}"
-        run_git(folder, ["commit", "-m", commit_msg])
+        run_git(folder, ["commit", "--no-gpg-sign", "-m", commit_msg])
         print_ok(f"已提交 {len(lines)} 个文件")
 
     # Step 4: 连接GitHub
@@ -680,19 +891,30 @@ def cmd_init(args):
     run_git(folder, ["remote", "add", "origin", auth_url])
 
     env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
     env.pop("GIT_ASKPASS", None)
     env["GIT_SSL_NO_VERIFY"] = "1"
-    push_result = subprocess.run(
-        ["git", "-c", "credential.helper=", "push", "-u", "origin", "main"],
-        cwd=str(folder), capture_output=True, text=True, encoding="utf-8",
-        errors="replace", timeout=300, env=env
-    )
-    if push_result.returncode != 0:
+    try:
         push_result = subprocess.run(
-            ["git", "-c", "credential.helper=", "push", "-u", "origin", "master"],
+            ["git", "-c", "credential.helper=", "push", "-u", "origin", "main"],
             cwd=str(folder), capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=300, env=env
         )
+    except subprocess.TimeoutExpired:
+        print_fail()
+        print_err("推送超时（300秒），可能是网络太慢或文件过大")
+        sys.exit(1)
+    if push_result.returncode != 0:
+        try:
+            push_result = subprocess.run(
+                ["git", "-c", "credential.helper=", "push", "-u", "origin", "master"],
+                cwd=str(folder), capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=300, env=env
+            )
+        except subprocess.TimeoutExpired:
+            print_fail()
+            print_err("推送超时（300秒），可能是网络太慢或文件过大")
+            sys.exit(1)
 
     if push_result.returncode == 0:
         print_done()
@@ -738,13 +960,16 @@ def cmd_init(args):
             save_project_config(folder, team_config)
             # 把 .gitsyncrc 也加入版本控制
             run_git(folder, ["add", PROJECT_CONFIG_FILE])
-            run_git(folder, ["commit", "-m", "🔧 chore: 添加 gitsync 团队配置"])
+            run_git(folder, ["commit", "--no-gpg-sign", "-m", "🔧 chore: 添加 gitsync 团队配置"])
             # 推送 .gitsyncrc
-            subprocess.run(
-                ["git", "-c", "credential.helper=", "push", "origin", "main"],
-                cwd=str(folder), capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=300, env=env
-            )
+            try:
+                subprocess.run(
+                    ["git", "-c", "credential.helper=", "push", "origin", "main"],
+                    cwd=str(folder), capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=300, env=env
+                )
+            except subprocess.TimeoutExpired:
+                print_warn(".gitsyncrc 推送超时，可稍后手动推送")
             print_ok(".gitsyncrc 已推送到远程仓库")
 
         total_time = timer.total()
@@ -1045,7 +1270,7 @@ def cmd_watch(args):
             continue
 
         if not changes:
-            ahead, _ = get_remote_status(p)
+            ahead, _ = get_remote_status(p, skip_fetch=True)
             if ahead > 0:
                 print_warn(f"本地领先 {ahead} 个提交，正在推送...")
                 ok, msg = push_current_branch(p)
@@ -1079,7 +1304,7 @@ def cmd_watch(args):
             else:
                 commit_msg = f"🔄 gitsync 自动同步 {timestamp}"
 
-            run_git(p, ["commit", "-m", commit_msg])
+            run_git(p, ["commit", "--no-gpg-sign", "-m", commit_msg])
             print_ok(f"已提交: {commit_msg}")
 
             # 推送
@@ -1222,8 +1447,8 @@ def cmd_sync(args):
         sys.exit(1)
 
     if not changes:
-        # 检查是否有未推送的提交
-        ahead, _ = get_remote_status(p)
+        # 检查是否有未推送的提交（前面 fetch_and_pull 已经 fetch 过了）
+        ahead, _ = get_remote_status(p, skip_fetch=True)
         if ahead > 0:
             print_ok(f"无未提交变更，但有 {ahead} 个本地提交未推送")
 
@@ -1297,7 +1522,7 @@ def cmd_sync(args):
         else:
             commit_msg = f"🔄 gitsync 自动同步 {timestamp}"
 
-    run_git(p, ["commit", "-m", commit_msg])
+    run_git(p, ["commit", "--no-gpg-sign", "-m", commit_msg])
     print_ok(f"已提交: {dim(commit_msg)}")
 
     # ---- Step 6: 推送 ----
@@ -1555,11 +1780,11 @@ def cmd_status(args):
 
 
 # ============================================================
-# gitsync share — 分享给队友（NEW）
+# gitsync share — 分享给队友（v2.1 增强：支持协作者邀请和部署密钥）
 # ============================================================
 
 def cmd_share(args):
-    """生成分享指引，方便邀请队友加入项目"""
+    """生成分享指引 + 帮队友获得仓库访问权限"""
     if args.path:
         target = str(Path(args.path).resolve())
     else:
@@ -1581,6 +1806,10 @@ def cmd_share(args):
     if not share_url:
         share_url = f"<请先将仓库推送到GitHub: gitsync init {target}>"
 
+    # 提取 owner/repo 用于 API 操作
+    owner, repo = parse_github_url(remote_url) if remote_url else (None, None)
+    token = resolve_token(args) if owner and repo else None
+
     print(f"\n  {bold('📋 gitsync share')} — 分享给队友")
     print(f"  {dim('═' * 55)}")
     print(f"  ")
@@ -1588,35 +1817,102 @@ def cmd_share(args):
     print(f"  {bold('仓库:')} {dim(share_url)}")
     print(f"  ")
 
-    # 方式一：有 gitsync
-    print(f"  {green('方式一')} {bold('（推荐）')} — 队友也装了 gitsync：")
+    # ---- 权限管理区 ----
+    if owner and repo and token:
+        print(f"  {bold('🔑 授予访问权限')}  {dim('（解决私有仓库队友无法 clone 的问题）')}")
+        print(f"  {dim('─' * 50)}")
+        print(f"  ")
+        print(f"  {green('A')}) {bold('邀请协作者')} — 最佳方式，队友用自己的 GitHub 账号")
+        print(f"     {dim('gitsync team add-member <GitHub用户名>')}")
+        print(f"  ")
+        print(f"  {yellow('B')}) {bold('生成只读部署密钥')} — 快速只读分享（SSH 密钥）")
+        print(f"     {dim('gitsync share --deploy-key')}")
+        print(f"  ")
+
+        # 如果指定了 --grant，立即添加协作者
+        if args.grant:
+            print(f"  {bold('邀请协作者...')}")
+            print_wait(f"正在邀请 {args.grant}")
+            ok, msg = add_collaborator(token, owner, repo, args.grant, args.permission or "push")
+            if ok:
+                print_done()
+                print_ok(msg)
+                # 更新 .gitsyncrc 中的团队列表
+                if project_config:
+                    team = project_config.get("team", [])
+                    if not any(m["name"] == args.grant for m in team):
+                        team.append({"name": args.grant, "role": args.permission or "developer"})
+                        project_config["team"] = team
+                        save_project_config(p, project_config)
+                        print_ok(f"已将 {args.grant} 加入 .gitsyncrc 团队列表")
+            else:
+                print_fail()
+                print_err(msg)
+            print(f"  ")
+
+        # 如果指定了 --deploy-key，生成部署密钥
+        if args.deploy_key:
+            print(f"  {bold('生成部署密钥...')}")
+            print_wait("正在生成 SSH 密钥对")
+            ok, pub_key, priv_key, msg = create_deploy_key(
+                token, owner, repo, f"gitsync-{repo}", read_only=True
+            )
+            if ok:
+                print_done()
+                print_ok(msg)
+                print(f"\n  {yellow('⚠')} {bold('私钥仅显示一次，请妥善保存！')}")
+                print(f"  {dim('─' * 50)}")
+                print(f"  {bold('队友使用方法：')}")
+                print(f"  ")
+                print(f"  1. 将以下私钥保存到文件（如 deploy_key）：")
+                print(f"  {dim('─' * 45)}")
+                print(priv_key)
+                print(f"  {dim('─' * 45)}")
+                print(f"  ")
+                print(f"  2. 设置权限: {dim('chmod 600 deploy_key')}  (Linux/Mac)")
+                print(f"  3. 克隆仓库:")
+                ssh_url = f"git@github.com:{owner}/{repo}.git"
+                clone_cmd = cyan('GIT_SSH_COMMAND="ssh -i ./deploy_key" git clone ' + ssh_url)
+                print(f"     {clone_cmd}")
+                print(f"  ")
+                print(f"  {yellow('💡 提示：')} 部署密钥是 {bold('只读')} 的，队友只能拉取不能推送。")
+                print(f"      如需读写权限，请用 {blue('gitsync team add-member <用户名>')}")
+            else:
+                print_fail()
+                print_err(msg)
+
+        print(f"  {dim('─' * 50)}")
+        print(f"  ")
+
+    elif not token and owner and repo:
+        print(f"  {bold('🔑 授予访问权限')}")
+        print(f"  {dim('─' * 50)}")
+        print(f"  {yellow('⚠')} 未检测到 GitHub Token，无法自动管理权限。")
+        print(f"  ")
+        print(f"  设置 Token 后即可使用：")
+        print(f"    $env:GITHUB_TOKEN='ghp_xxx'     # PowerShell")
+        print(f"    export GITHUB_TOKEN='ghp_xxx'   # Bash")
+        print(f"    然后重新运行: {blue('gitsync share --grant <队友GitHub用户名>')}")
+        print(f"  {dim('─' * 50)}")
+        print(f"  ")
+
+    # ---- 克隆方式 ----
+    print(f"  {bold('📥 队友克隆方式')}")
     print(f"  {dim('─' * 50)}")
+    print(f"  ")
+    print(f"  {green('方式一')} {bold('（推荐）')} — 队友也装了 gitsync：")
     print(f"  {cyan('gitsync clone')} {share_url}")
     print(f"  ")
-    print(f"  这条命令会自动：")
-    print(f"    ✓ 克隆仓库")
-    print(f"    ✓ 读取团队配置")
-    print(f"    ✓ 运行初始化命令")
-    print(f"    ✓ 注册到本地监护列表")
-    print(f"  ")
-
-    # 方式二：纯 git
-    print(f"  {yellow('方式二')} — 队友用纯 git：")
-    print(f"  {dim('─' * 50)}")
+    print(f"  {yellow('方式二')} — 纯 git：")
     print(f"  git clone {share_url}")
     print(f"  cd {p.name}")
     print(f"  gitsync register .")
     print(f"  ")
-
-    # 方式三：分享 gitsync 本身
     print(f"  {dim('方式三')} — 队友还没有 gitsync：")
-    print(f"  {dim('─' * 50)}")
-    print(f"  1. 把 gitsync 文件夹分享给队友")
-    print(f"  2. 让他们运行: setup.bat")
-    print(f"  3. 然后执行方式一或方式二")
+    print(f"  分享 gitsync 文件夹 → 运行 setup.bat → 然后方式一")
     print(f"  ")
 
-    # 如果配置了团队，显示额外信息
+    # 团队规范提醒
     if project_config:
         rules = project_config.get("rules", {})
         print(f"  {bold('📏 团队规范提醒')}")
@@ -1627,9 +1923,6 @@ def cmd_share(args):
         if protected:
             print(f"  保护分支: {yellow(', '.join(protected))}")
             print(f"  {dim('  （不能直接在保护分支上推送，需通过 Pull Request）')}")
-        template = rules.get("commit_template", "")
-        if template:
-            print(f"  提交模板: {dim(template)}")
         print()
 
     print(f"  {dim('═' * 55)}")
@@ -1641,18 +1934,22 @@ def cmd_share(args):
 # ============================================================
 
 def cmd_team(args):
-    """团队配置管理：init / info / add-member / onboard"""
+    """团队配置管理：init / info / add-member / remove-member / onboard"""
     subcmd = args.team_command
 
     if subcmd == "init":
         _team_init(args)
     elif subcmd == "info":
         _team_info(args)
+    elif subcmd == "add-member":
+        _team_add_member(args)
+    elif subcmd == "remove-member":
+        _team_remove_member(args)
     elif subcmd == "onboard":
         _team_onboard(args)
     else:
         print_err(f"未知的 team 子命令: {subcmd}")
-        print(f"  可用: {blue('init')}, {blue('info')}, {blue('onboard')}")
+        print(f"  可用: {blue('init')}, {blue('info')}, {blue('add-member')}, {blue('remove-member')}, {blue('onboard')}")
 
 
 def _resolve_team_target(args):
@@ -1743,7 +2040,7 @@ def _team_init(args):
     run_git(p, ["add", PROJECT_CONFIG_FILE])
     has_changes = get_uncommitted_changes(p)
     if any(fp == PROJECT_CONFIG_FILE for _, fp in has_changes):
-        run_git(p, ["commit", "-m", "🔧 chore: 添加 gitsync 团队配置"])
+        run_git(p, ["commit", "--no-gpg-sign", "-m", "🔧 chore: 添加 gitsync 团队配置"])
         print_ok(".gitsyncrc 已提交到本地仓库")
 
     print(f"\n  {green('✅ 团队配置初始化完成！')}")
@@ -1812,6 +2109,105 @@ def _team_info(args):
     print()
 
 
+def _team_add_member(args):
+    """通过 GitHub API 邀请协作者加入仓库"""
+    target = _resolve_team_target(args)
+    p = Path(target)
+
+    if not is_git_repo(p):
+        print_err(f"不是Git仓库: {p}")
+        sys.exit(1)
+
+    username = args.username
+    if not username:
+        print_err("请指定队友的 GitHub 用户名")
+        print(f"  用法: {blue('gitsync team add-member <GitHub用户名>')}")
+        sys.exit(1)
+
+    remote_url = get_remote_url(p)
+    owner, repo = parse_github_url(remote_url)
+    if not owner or not repo:
+        print_err("无法解析远程仓库地址，请确认已关联 GitHub 仓库")
+        print(f"  当前 remote: {remote_url or '无'}")
+        sys.exit(1)
+
+    token = resolve_token(args)
+    if not token:
+        print_err("未找到 GitHub Token，无法管理协作者")
+        print(f"  → 设置环境变量: $env:GITHUB_TOKEN='ghp_xxx'")
+        sys.exit(1)
+
+    permission = args.permission or "push"
+
+    print_team_header("👤 gitsync team add-member")
+    print(f"  仓库: {cyan(f'{owner}/{repo}')}")
+    print(f"  用户: {bold(username)}")
+    print(f"  权限: {yellow(permission)}")
+    print()
+
+    print_wait("正在发送邀请")
+    ok, msg = add_collaborator(token, owner, repo, username, permission)
+    if ok:
+        print_done()
+        print_ok(msg)
+        print(f"\n  {green('📨 邀请链接:')}")
+        print(f"  {dim('https://github.com/' + owner + '/' + repo + '/invitations')}")
+        # 更新 .gitsyncrc
+        project_config = load_project_config(p)
+        if project_config:
+            team = project_config.get("team", [])
+            if not any(m["name"] == username for m in team):
+                team.append({"name": username, "role": permission})
+                project_config["team"] = team
+                save_project_config(p, project_config)
+                print_ok(f"已将 {username} 加入 .gitsyncrc 团队列表")
+        print(f"\n  {yellow('💡')} 队友接受邀请后，就可以用 {blue('gitsync clone')} 克隆仓库了。")
+    else:
+        print_fail()
+        print_err(msg)
+        sys.exit(1)
+
+
+def _team_remove_member(args):
+    """从 GitHub 仓库中移除协作者"""
+    target = _resolve_team_target(args)
+    p = Path(target)
+
+    if not is_git_repo(p):
+        print_err(f"不是Git仓库: {p}")
+        sys.exit(1)
+
+    username = args.username
+    remote_url = get_remote_url(p)
+    owner, repo = parse_github_url(remote_url)
+    if not owner or not repo:
+        print_err("无法解析远程仓库地址")
+        sys.exit(1)
+
+    token = resolve_token(args)
+    if not token:
+        print_err("未找到 GitHub Token")
+        sys.exit(1)
+
+    confirm = input(f"  确认从 {owner}/{repo} 移除协作者 {bold(username)}？(y/N): ")
+    if confirm.lower() not in ("y", "yes"):
+        print(yellow("  已取消"))
+        return
+
+    endpoint = f"/repos/{owner}/{repo}/collaborators/{username}"
+    try:
+        github_api_delete(token, endpoint)
+        print_ok(f"已从仓库移除 {username}")
+        # 更新 .gitsyncrc
+        project_config = load_project_config(p)
+        if project_config:
+            project_config["team"] = [m for m in project_config.get("team", [])
+                                       if m["name"] != username]
+            save_project_config(p, project_config)
+    except RuntimeError as e:
+        print_err(f"移除失败: {e}")
+
+
 def _team_onboard(args):
     """新人上手：从URL克隆并完成所有配置"""
     url = args.url
@@ -1851,12 +2247,16 @@ def main():
   gitsync sync [路径]                  完整团队同步：拉取→提交→推送
   gitsync clone <url> [目录]           加入团队项目（一键克隆+配置）
   gitsync status [路径]                查看团队状态面板
-  gitsync share [路径]                 生成分享指引
+  gitsync share [路径]                 生成分享指引 + 授予队友权限
+  gitsync share --grant <GitHub用户名>  邀请队友为仓库协作者
+  gitsync share --deploy-key            生成只读 SSH 部署密钥
 
 {blue('配置命令:')}
 
   gitsync team init [路径]             初始化团队配置（创建 .gitsyncrc）
   gitsync team info [路径]             查看团队配置
+  gitsync team add-member <用户名>      邀请队友加入 GitHub 仓库
+  gitsync team remove-member <用户名>   从仓库移除协作者
   gitsync team onboard <url>           新人一站式加入团队
 
 {blue('快速上手团队协作:')}
@@ -1949,9 +2349,16 @@ def main():
     # ---- share (NEW) ----
     p_share = subparsers.add_parser(
         "share",
-        help="生成分享指引（发给队友）"
+        help="生成分享指引 + 授予仓库访问权限"
     )
     p_share.add_argument("path", nargs="?", default=None, help="仓库路径（默认当前目录）")
+    p_share.add_argument("--grant", metavar="GITHUB_USERNAME",
+                         help="邀请 GitHub 用户为仓库协作者")
+    p_share.add_argument("--permission", choices=["pull", "push", "admin"],
+                         default="push", help="协作者权限（默认 push）")
+    p_share.add_argument("--deploy-key", action="store_true",
+                         help="生成只读 SSH 部署密钥供队友下载")
+    p_share.add_argument("--token", help="GitHub Personal Access Token", metavar="TOKEN")
 
     # ---- team (NEW) ----
     p_team = subparsers.add_parser(
@@ -1965,6 +2372,18 @@ def main():
 
     p_team_info = p_team_sub.add_parser("info", help="查看团队配置")
     p_team_info.add_argument("path", nargs="?", default=None, help="仓库路径（默认当前目录）")
+
+    p_team_add = p_team_sub.add_parser("add-member", help="邀请队友加入 GitHub 仓库")
+    p_team_add.add_argument("username", help="队友的 GitHub 用户名")
+    p_team_add.add_argument("--permission", choices=["pull", "push", "admin"],
+                            default="push", help="协作者权限（默认 push）")
+    p_team_add.add_argument("--token", help="GitHub Personal Access Token", metavar="TOKEN")
+    p_team_add.add_argument("path", nargs="?", default=None, help="仓库路径（默认当前目录）")
+
+    p_team_remove = p_team_sub.add_parser("remove-member", help="从仓库移除协作者")
+    p_team_remove.add_argument("username", help="要移除的 GitHub 用户名")
+    p_team_remove.add_argument("--token", help="GitHub Personal Access Token", metavar="TOKEN")
+    p_team_remove.add_argument("path", nargs="?", default=None, help="仓库路径（默认当前目录）")
 
     p_team_onboard = p_team_sub.add_parser("onboard", help="新人加入团队")
     p_team_onboard.add_argument("url", help="Git仓库URL")
