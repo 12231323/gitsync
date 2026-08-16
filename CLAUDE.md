@@ -6,6 +6,7 @@
 - `gitsync clone <url>` → 新人一条命令加入团队项目
 - `gitsync share` → 生成分享指引
 - `gitsync team init` → 初始化团队配置（生成 .gitsyncrc）
+- `gitsync gitignore` → 按项目类型生成 .gitignore（支持 FPGA/Vivado）
 
 v2.0 相比 v1.0 的核心升级：
 - 分支感知（不再硬编码 main/master）
@@ -54,6 +55,7 @@ gitsync share                    # 分享给队友
 gitsync team init                # 创建 .gitsyncrc
 gitsync team info                # 查看团队配置
 gitsync team onboard <url>       # 新人加盟
+gitsync gitignore                # 生成/更新 .gitignore（按项目类型，支持 FPGA/Vivado）
 
 # === 基础命令（v1.0 保留） ===
 gitsync init ./项目 --team        # 创建团队仓库
@@ -92,3 +94,4 @@ gitsync CLI 解析参数
 3. **保护主干** — 推送到受保护分支时给出警告
 4. **冲突可处理** — 检测冲突并给出清晰的解决步骤
 5. **每一步写日志** — 记录操作内容和结果
+6. **FPGA 友好** — 自动识别 Verilog/VHDL/Vivado 工程，生成合适的 .gitignore 与上手提示

@@ -94,6 +94,7 @@ gitsync sync
 | `gitsync team init` | 初始化团队配置 | `gitsync team init` |
 | `gitsync team info` | 查看团队信息 | `gitsync team info` |
 | `gitsync team onboard <url>` | 新人加盟 | `gitsync team onboard https://...` |
+| `gitsync gitignore [path]` | 按项目类型生成 .gitignore | `gitsync gitignore` |
 
 ### 基础命令（v1.0 保留）
 
@@ -146,6 +147,46 @@ gitsync sync
 
 ---
 
+## 🖥️ FPGA / Vivado 开发支持
+
+FPGA 工程（Verilog / VHDL / Vivado / Quartus）会被自动识别，并生成合适的 `.gitignore`，避免把 Vivado 生成物（`.runs`、`.cache`、`.gen`、`.jou`、`.log` 等）提交到 Git。
+
+### 常用命令
+
+```bash
+# 在工程根目录，自动识别类型并生成 .gitignore
+gitsync gitignore
+
+# 查看所有可用模板
+gitsync gitignore --list
+
+# 强制指定 Vivado 模板
+gitsync gitignore --template fpga-vivado
+```
+
+### 自动识别的项目类型
+
+| 模板名 | 适用场景 |
+|------|------|
+| `fpga-vivado` | Xilinx Vivado 工程（含 `.xpr`） |
+| `fpga` | 通用 RTL：Verilog / VHDL / Quartus / Tcl 脚本 |
+| `c` | C / C++（嵌入式固件） |
+| `python` | Python 脚本 |
+
+> 混合工程（例如 C + Verilog + Vivado + Python）会优先识别为 FPGA 模板——FPGA 模板本身已经涵盖了固件编译产物与 Python 脚本的忽略规则。
+
+### .gitignore 会忽略的 Vivado 生成物
+
+```text
+*.runs/  *.cache/  *.gen/  *.sim/  *.ip_user_files/  *.hw/  *.Xil/
+*.jou  *.log  *.str  *.bit  *.ltx
+xsim.dir/  xvlog.*  xvhdl.*  xelab.*  xsim.*
+```
+
+> 需要跟踪发布用 bitstream 时，可在 `.gitignore` 中删除对应 `*.bit` 条目（文件内每条规则都可自行增删）。
+
+---
+
 ## 🔧 .gitsyncrc 团队配置
 
 项目根目录的 `.gitsyncrc` 文件（可提交到 git）定义了团队规范：
@@ -162,7 +203,11 @@ gitsync sync
     "protect_branches": ["main", "master", "release/*"],
     "commit_style": "conventional",
     "commit_template": "{type}: {message}",
-    "pull_before_push": true
+    "pull_before_push": true,
+    "require_gpg_sign": false
+  },
+  "templates": {
+    "gitignore": "fpga-vivado"
   },
   "onboarding": {
     "setup_commands": ["pip install -r requirements.txt"],

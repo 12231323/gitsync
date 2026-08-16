@@ -197,6 +197,229 @@ def get_commit_template(project_config):
 
 
 # ============================================================
+# .gitignore 模板库（支持 FPGA / Vivado）
+# ============================================================
+
+# 项目类型检测时跳过这些生成目录，避免误判 + 提速
+_SKIP_DIRS = {
+    ".git", "__pycache__", "node_modules", ".venv", "venv",
+    # FPGA / EDA 生成目录
+    ".cache", ".runs", ".gen", ".sim", ".ip_user_files", ".hw",
+    ".Xil", ".xil", "xsim.dir",
+}
+
+# 各项目类型对应的 .gitignore 内容
+_FPGA_SIM = """\
+# 仿真波形与日志（通常很大，勿提交）
+*.vcd
+*.fsdb
+*.fsdb.*
+*.fst
+*.ghw
+*.wlf
+*.vstf
+*.sdf
+*.sdf.gz
+transcript
+
+# 仿真器工作目录
+work/
+simv*
+csrc/
+DVEfiles/
+ucli.key
+verdiLog/
+*.daidir/
+"""
+
+_FPGA_BUILD = """\
+# 固件 / 软件编译产物
+build/
+*.o
+*.obj
+*.a
+*.lib
+*.elf
+*.hex
+*.bin
+
+# Python 脚本
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+"""
+
+_FPGA_VIVADO = """\
+# Vivado 生成目录（可重新生成，勿提交）
+*.cache/
+*.hw/
+*.ip_user_files/
+*.runs/
+*.gen/
+*.sim/
+*.Xil/
+.xil/
+*.jou
+*.log
+*.str
+webtalk*.jou
+webtalk*.log
+*.bit
+*.ltx
+
+# Vivado 仿真
+xsim.dir/
+xvlog.*
+xvhdl.*
+xelab.*
+xsim.*
+"""
+
+GITIGNORE_TEMPLATES = {
+    "generic": """\
+# ---- 通用 (gitsync 模板) ----
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+""",
+    "python": """\
+# ---- Python (gitsync 模板) ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.log
+""",
+    "node": """\
+# ---- Node.js (gitsync 模板) ----
+node_modules/
+dist/
+build/
+*.log
+.env
+.env.*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+""",
+    "java": """\
+# ---- Java (gitsync 模板) ----
+target/
+*.class
+*.jar
+*.war
+.gradle/
+build/
+.idea/
+*.iml
+""",
+    "c": """\
+# ---- C / C++ (gitsync 模板) ----
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+*.out
+""",
+    "csharp": """\
+# ---- C# (gitsync 模板) ----
+bin/
+obj/
+*.user
+.vs/
+""",
+    "fpga": """\
+# ---- FPGA / RTL (gitsync 模板) ----
+""" + _FPGA_SIM + "\n" + _FPGA_BUILD,
+    "fpga-vivado": """\
+# ---- FPGA + Vivado (gitsync 模板) ----
+""" + _FPGA_VIVADO + "\n" + _FPGA_SIM + "\n" + _FPGA_BUILD,
+}
+
+TEMPLATE_LABELS = {
+    "generic": "通用",
+    "python": "Python",
+    "node": "Node.js",
+    "java": "Java",
+    "c": "C / C++",
+    "csharp": "C#",
+    "fpga": "FPGA / RTL（Verilog·VHDL·仿真·C·Python）",
+    "fpga-vivado": "FPGA + Vivado（Xilinx 工程）",
+}
+
+
+def get_gitignore_template(name):
+    """根据模板名返回 .gitignore 内容；未知模板回退到通用模板。"""
+    return GITIGNORE_TEMPLATES.get(name, GITIGNORE_TEMPLATES["generic"])
+
+
+def write_gitignore(folder, template_name):
+    """
+    按模板生成 / 合并 .gitignore。
+
+    - 文件不存在：直接创建并写入模板内容。
+    - 文件已存在：把模板中缺失的条目追加进去（不重复、不覆盖已有内容）。
+
+    返回 (created: bool, added: int, new_lines: [str])
+    """
+    folder = Path(folder)
+    gitignore_path = folder / ".gitignore"
+    template = get_gitignore_template(template_name)
+
+    if not gitignore_path.exists():
+        content = (
+            "# 本文件由 gitsync 根据项目类型自动生成\n"
+            "# 运行 gitsync gitignore --list 查看所有模板\n"
+            "# 可自行增删条目\n\n"
+            + template
+        )
+        gitignore_path.write_text(content, encoding="utf-8")
+        return (True, len(template.splitlines()), template.splitlines())
+
+    existing = gitignore_path.read_text(encoding="utf-8")
+    existing_patterns = set()
+    for line in existing.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            existing_patterns.add(s)
+
+    new_lines = []
+    for line in template.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#") and s not in existing_patterns:
+            new_lines.append(s)
+            existing_patterns.add(s)
+
+    if not new_lines:
+        return (False, 0, [])
+
+    block = "\n# ---- 追加的模板条目（gitsync: %s）----\n" % template_name
+    block += "\n".join(new_lines) + "\n"
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    gitignore_path.write_text(existing + block, encoding="utf-8")
+    return (False, len(new_lines), new_lines)
+
+
+# ============================================================
 # Git 底层操作
 # ============================================================
 
@@ -754,6 +977,9 @@ def cmd_init(args):
         sys.exit(1)
     print_ok("Git 已就绪")
 
+    # 检测项目类型（用于 .gitignore 模板）
+    detected_type = _detect_project_type(folder)
+
     # Step 2: git init
     print_step("2/6", "初始化Git仓库...")
     if is_git_repo(folder):
@@ -761,6 +987,13 @@ def cmd_init(args):
     else:
         run_git(folder, ["init", "-b", "main"])
         print_ok("git init 完成")
+
+    # 按项目类型生成 .gitignore（必须在 git add 之前）
+    _gi_created, _gi_added, _ = write_gitignore(folder, detected_type)
+    if _gi_created:
+        print_ok(f".gitignore 已生成（项目类型: {cyan(detected_type)}）")
+    elif _gi_added:
+        print_ok(f".gitignore 已补充 {_gi_added} 条条目（项目类型: {cyan(detected_type)}）")
 
     # Step 3: add + commit
     print_step("3/6", "添加文件并提交...")
@@ -943,7 +1176,7 @@ def cmd_init(args):
                     "require_gpg_sign": False
                 },
                 "templates": {
-                    "gitignore": _detect_project_type(folder)
+                    "gitignore": detected_type
                 },
                 "onboarding": {
                     "setup_commands": [],
@@ -951,11 +1184,13 @@ def cmd_init(args):
                 }
             }
 
-            # 检测是否有 requirements.txt
-            if (folder / "requirements.txt").exists():
-                team_config["onboarding"]["setup_commands"].append("pip install -r requirements.txt")
-            if (folder / "package.json").exists():
-                team_config["onboarding"]["setup_commands"].append("npm install")
+            # 自动检测依赖与 FPGA 上手提示
+            team_config["onboarding"]["setup_commands"] = _detect_setup_commands(folder)
+            _fpga_hint = _fpga_getting_started_hint(folder)
+            if _fpga_hint:
+                team_config["onboarding"]["getting_started"] = (
+                    _fpga_hint + "\n" + team_config["onboarding"]["getting_started"]
+                )
 
             save_project_config(folder, team_config)
             # 把 .gitsyncrc 也加入版本控制
@@ -1025,15 +1260,35 @@ def _diagnose_push_error(stderr, folder):
 
 
 def _detect_project_type(folder):
-    """根据文件后缀检测项目类型，返回 .gitignore 模板名"""
+    """
+    根据文件后缀 / 工程标记检测项目类型，返回 .gitignore 模板名。
+
+    FPGA 工程优先判定：只要出现 RTL 或 EDA 工程标记（Vivado/Quartus），
+    就返回 FPGA 模板（模板会同时涵盖 C / Python 等常见伴生文件），
+    避免被顶层 Python / C 脚本误判成纯软件工程。
+    """
+    folder = Path(folder)
     ext_counts = {}
-    for root, _, files in os.walk(folder):
-        if ".git" in root or "__pycache__" in root:
-            continue
+    fpga_markers = {".v", ".sv", ".vh", ".vhd", ".xdc", ".bd", ".qpf", ".qsf", ".tcl"}
+    has_vivado = False
+
+    for root, dirs, files in os.walk(folder):
+        # 跳过生成目录，避免误判 + 提速
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         for f in files:
             ext = Path(f).suffix.lower()
+            if ext == ".xpr":
+                has_vivado = True
             if ext:
                 ext_counts[ext] = ext_counts.get(ext, 0) + 1
+
+    # 优先：Vivado 工程
+    if has_vivado:
+        return "fpga-vivado"
+    # FPGA / RTL 工程（Verilog / VHDL / Quartus / Tcl 脚本等）
+    if any(e in fpga_markers for e in ext_counts):
+        return "fpga"
+
     # 按常见程度排序
     top_exts = sorted(ext_counts.items(), key=lambda x: -x[1])
     top_set = {e for e, _ in top_exts[:5]}
@@ -1048,10 +1303,83 @@ def _detect_project_type(folder):
         return "c"
     elif ".cs" in top_set:
         return "csharp"
-    elif ".v" in top_set or ".vhd" in top_set or ".sv" in top_set:
-        return "fpga"
     else:
         return "generic"
+
+
+def _detect_setup_commands(p):
+    """根据项目内容自动检测初始化命令，返回 list。"""
+    p = Path(p)
+    cmds = []
+    if (p / "requirements.txt").exists():
+        cmds.append("pip install -r requirements.txt")
+    if (p / "package.json").exists():
+        cmds.append("npm install")
+    if (p / "CMakeLists.txt").exists():
+        cmds.append("cmake -B build && cmake --build build")
+    if (p / "Makefile").exists():
+        cmds.append("make")
+    return cmds
+
+
+def _fpga_getting_started_hint(p):
+    """若为 FPGA 工程，返回额外的上手提示；否则返回空串。"""
+    p = Path(p)
+    xpr = list(p.glob("*.xpr"))
+    if xpr:
+        return f"Vivado 工程：打开 {xpr[0].name} 或运行 vivado {xpr[0].name}"
+    qpf = list(p.glob("*.qpf"))
+    if qpf:
+        return f"Quartus 工程：打开 {qpf[0].name}"
+    return ""
+
+
+def _list_gitignore_templates():
+    """列出所有可用的 .gitignore 模板"""
+    print_team_header("📐 可用的 .gitignore 模板")
+    for name in GITIGNORE_TEMPLATES:
+        label = TEMPLATE_LABELS.get(name, name)
+        print(f"  {cyan(name)}  {label}")
+    print()
+    print(f"  用法:")
+    print(f"    {blue('gitsync gitignore')}   # 自动检测类型并生成")
+    print(f"    {blue('gitsync gitignore --template fpga-vivado')}  # 指定模板")
+    print()
+
+
+def cmd_gitignore(args):
+    """根据项目类型生成 / 更新 .gitignore"""
+    if getattr(args, "list", False):
+        _list_gitignore_templates()
+        return
+
+    if args.path:
+        target = str(Path(args.path).resolve())
+    else:
+        target = str(Path.cwd())
+
+    p = Path(target)
+    if not p.exists():
+        print_err(f"路径不存在: {p}")
+        sys.exit(1)
+
+    template = args.template or _detect_project_type(p)
+
+    print_team_header("📐 gitsync gitignore")
+    print(f"  目标: {p}")
+    print(f"  模板: {cyan(template)}（{TEMPLATE_LABELS.get(template, template)}）")
+    print()
+
+    created, added, new_lines = write_gitignore(p, template)
+    if created:
+        print_ok(f"已创建 .gitignore（{template} 模板）")
+    elif added:
+        print_ok(f"已向 .gitignore 追加 {added} 条条目")
+        for line in new_lines:
+            print(f"    + {dim(line)}")
+    else:
+        print_warn(".gitignore 已包含该模板的全部条目，无需更新")
+    print()
 
 
 # ============================================================
@@ -1641,6 +1969,13 @@ def cmd_clone(args):
             if protected:
                 print(f"    保护分支: {yellow(', '.join(protected))}")
 
+        # 若仓库缺少 .gitignore，按团队模板补齐
+        _tpl = project_config.get("templates", {}).get("gitignore")
+        if _tpl and not (target_path / ".gitignore").exists():
+            _c, _a, _ = write_gitignore(target_path, _tpl)
+            if _c or _a:
+                print_ok(f"已按团队模板生成 .gitignore（{_tpl}）")
+
         # 运行 setup_commands
         setup_cmds = project_config.get("onboarding", {}).get("setup_commands", [])
         if setup_cmds:
@@ -2026,13 +2361,13 @@ def _team_init(args):
         }
     }
 
-    # 自动检测依赖
-    if (p / "requirements.txt").exists():
-        config["onboarding"]["setup_commands"].append("pip install -r requirements.txt")
-    if (p / "package.json").exists():
-        config["onboarding"]["setup_commands"].append("npm install")
-    if (p / "CMakeLists.txt").exists():
-        config["onboarding"]["setup_commands"].append("cmake -B build && cmake --build build")
+    # 自动检测依赖与 FPGA 上手提示
+    config["onboarding"]["setup_commands"] = _detect_setup_commands(p)
+    _fpga_hint = _fpga_getting_started_hint(p)
+    if _fpga_hint:
+        config["onboarding"]["getting_started"] = (
+            _fpga_hint + "\n" + config["onboarding"]["getting_started"]
+        )
 
     save_project_config(p, config)
 
@@ -2046,9 +2381,10 @@ def _team_init(args):
     print(f"\n  {green('✅ 团队配置初始化完成！')}")
     print()
     print(f"  {bold('下一步:')}")
-    print(f"    1. {blue('gitsync sync')}        推送到远程（包括 .gitsyncrc）")
-    print(f"    2. {blue('gitsync share')}       生成分享指引发给队友")
-    print(f"    3. 队友运行 {cyan('gitsync clone <url>')}  加入团队")
+    print(f"    1. {blue('gitsync gitignore')}   生成 .gitignore（按项目类型）")
+    print(f"    2. {blue('gitsync sync')}        推送到远程（包括 .gitsyncrc）")
+    print(f"    3. {blue('gitsync share')}       生成分享指引发给队友")
+    print(f"    4. 队友运行 {cyan('gitsync clone <url>')}  加入团队")
     print()
 
 
@@ -2095,7 +2431,8 @@ def _team_info(args):
     templates = project_config.get("templates", {})
     print(f"\n  {bold('📐 模板:')}")
     for key, value in templates.items():
-        print(f"    {key}: {value}")
+        label = TEMPLATE_LABELS.get(value, value)
+        print(f"    {key}: {cyan(value)}（{label}）")
 
     # 上手
     onboarding = project_config.get("onboarding", {})
@@ -2250,6 +2587,7 @@ def main():
   gitsync share [路径]                 生成分享指引 + 授予队友权限
   gitsync share --grant <GitHub用户名>  邀请队友为仓库协作者
   gitsync share --deploy-key            生成只读 SSH 部署密钥
+  gitsync gitignore [路径]             按项目类型生成 .gitignore（支持 FPGA/Vivado）
 
 {blue('配置命令:')}
 
@@ -2360,6 +2698,15 @@ def main():
                          help="生成只读 SSH 部署密钥供队友下载")
     p_share.add_argument("--token", help="GitHub Personal Access Token", metavar="TOKEN")
 
+    # ---- gitignore (NEW) ----
+    p_gitignore = subparsers.add_parser(
+        "gitignore",
+        help="按项目类型生成/更新 .gitignore（支持 FPGA/Vivado）"
+    )
+    p_gitignore.add_argument("path", nargs="?", default=None, help="仓库路径（默认当前目录）")
+    p_gitignore.add_argument("--template", help="指定模板名（如 fpga-vivado）", metavar="NAME")
+    p_gitignore.add_argument("--list", action="store_true", help="列出所有可用模板")
+
     # ---- team (NEW) ----
     p_team = subparsers.add_parser(
         "team",
@@ -2409,6 +2756,7 @@ def main():
         "clone": cmd_clone,
         "status": cmd_status,
         "share": cmd_share,
+        "gitignore": cmd_gitignore,
         "team": cmd_team,
     }
 
